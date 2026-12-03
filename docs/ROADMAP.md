@@ -106,4 +106,4 @@
 | 리뷰(Codex 작성 → agy) | ✅ 12/03 agy 2회·Claude: 비파이프라인 쓰기 속도·루프 막는 SSH 닫기·종료 원인 경쟁 수정, 나머지 낮음 기록 |
 | 검증 | ✅ 12/03 가짜 sshd: 셸 exit 중 업로드·1.5GB·취소 시 반쪽 삭제·t_dlout·t_dlclose·t_smoke 통과. 실서버(OpenSSH 9.9p1) 1.2GB 431초 성공(rekey 2회). t_sftp_failure는 수정 전부터 실패(기존) |
 | 기록만(낮음) | ⏳ SCP 쓰기 즉시 실패 시 EOF 경쟁 잔존, exec_no_stdin stderr 2MB 초과 시 막힘(기존과 같음), T() shield 취소 지연, fsadapt·ftpconn 세션 지연 닫기 없음, t_sftp_failure 기존 실패 |
-| 커밋·릴리즈 v1.4.1 | ⏳ |
+| 커밋·릴리즈 v1.4.1 | ✅ 12/03 main 38f686d, 태그 v1.4.1 → CI build 성공·release 승인 후 서명. 공개 링크에서 받은 manifest 서명 앱 공개키로 검증(1.4.0 대비 상향), zip 안 229개 파일 해시 일치, exe FileVersion 1.4.1, notes ko 754자·en 1217자. zip SHA-256 0ca365ed… |
