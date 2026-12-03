@@ -1,8 +1,10 @@
 """공통: 경로, 실행 모드, 세션 레지스트리, JSON 저장소."""
 import json
 import os
+import re
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 FROZEN = getattr(sys, "frozen", False)   # PyInstaller exe로 실행 중
@@ -51,6 +53,65 @@ NO_WINDOW = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)
 # 터미널 접속마다 발급하는 세션 ID → {"client": SSHClient, "enc": str, "shellpid": int|None}
 # (SFTP·모니터링 채널을 같은 SSH 연결에 붙이기 위함)
 SESSIONS = {}
+
+
+def _close_ssh(sess):
+    print("[-] SSH 연결 닫기")
+    try:
+        sess["client"].close()
+    finally:
+        if sess.get("jump"):
+            sess["jump"].close()
+
+
+def close_session(sess):
+    with sess.setdefault("transfer_lock", threading.Lock()):
+        if sess.get("ssh_closing"):
+            return
+        sess["ssh_closing"] = True
+        count = sess.get("transfers", 0)
+        if count:
+            print(f"[-] SSH 닫기 지연: 전송 {count}건 대기")
+            return
+        sess["ssh_closed"] = True
+    _close_ssh(sess)
+
+
+@contextmanager
+def transfer(sess):
+    with sess.setdefault("transfer_lock", threading.Lock()):
+        if sess.get("ssh_closing"):
+            raise EOFError("SSH session closing")
+        sess["transfers"] = sess.get("transfers", 0) + 1
+    try:
+        yield
+    finally:
+        with sess["transfer_lock"]:
+            sess["transfers"] -= 1
+            close = (sess["transfers"] == 0 and sess.get("ssh_closing")
+                     and not sess.get("ssh_closed"))
+            if close:
+                sess["ssh_closed"] = True
+        if close:
+            threading.Thread(target=_close_ssh, args=(sess,), daemon=True).start()
+
+
+def diagnostic_text(value):
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    return re.sub(r"(?i)((?:password|passwd|token|authorization|secret)\s*[=:]\s*)\S+",
+                  r"\1[redacted]", text)
+
+
+def log_ws_close(ws, label):
+    code = getattr(ws, "close_code", None)
+    reason = getattr(ws, "close_reason", "") or ""
+    sent = getattr(getattr(ws, "protocol", None), "close_sent", None)
+    if sent is not None and sent.code not in (1000, 1001):
+        # ping timeout은 상대 close 응답이 없어 close_code가 1006일 수 있다.
+        code, reason = sent.code, sent.reason
+    if code is not None and code not in (1000, 1001, 1005):
+        print(f"[!] {label} WS 끊김: {code} {diagnostic_text(reason)}")
+
 
 _lock = threading.Lock()
 

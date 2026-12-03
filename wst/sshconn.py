@@ -329,12 +329,27 @@ def scrub(p):
             d.pop(k, None)
 
 
+def exec_no_stdin(client, cmd, timeout=None):
+    """stdin 파일 없이 실행 → (stdout 바이트, stderr 바이트, 종료 코드)."""
+    if not hasattr(client, "get_transport"):       # FTP·로컬 어댑터의 기존 오류 유지
+        client.exec_command(cmd, timeout=timeout)
+    chan = client.get_transport().open_session(timeout=timeout)
+    try:
+        chan.settimeout(timeout)
+        chan.exec_command(cmd)
+        # ChannelStdinFile의 GC가 shutdown_write()를 호출하면 CLOSE 뒤 EOF가 나갈 수 있다.
+        with chan.makefile("rb") as stdout, chan.makefile_stderr("rb") as stderr:
+            out, err = stdout.read(), stderr.read()
+        return out, err, chan.recv_exit_status()
+    finally:
+        chan.close()
+
+
 def exec_sh(client, script, timeout=10):
     """같은 SSH 연결에서 sh 스크립트 실행 → (stdout 바이트, 종료코드).
     로그인 셸이 csh/fish여도 되도록 항상 sh -c 로 감싼다."""
-    stdin, stdout, stderr = client.exec_command("sh -c " + shlex.quote(script), timeout=timeout)
-    out = stdout.read()
-    return out, stdout.channel.recv_exit_status()
+    out, _, code = exec_no_stdin(client, "sh -c " + shlex.quote(script), timeout=timeout)
+    return out, code
 
 
 def exec_text(client, script, timeout=10):

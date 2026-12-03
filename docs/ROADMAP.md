@@ -97,3 +97,13 @@
 | 기록만(낮음) | ⏳ --relaunch인데 대기 전 단계 실패면 다시 안 띄움, update._mode()가 설정 옮기기 규칙 중복, 재시작 확인 창이 창마다 뜸 |
 | 통합·릴리즈 v1.4.0 | ✅ 11/19 로컬 exe 빌드(build 7) 실측: 시작·v1.4.0·notify 기본·잘못된 입력 거부·실제 GitHub 확인 latest. main 커밋 38ac679, 태그 v1.4.0 push → CI(release 환경 승인 필요) |
 | GitHub 릴리즈 v1.4.0(CI, build 7, 승인 후 서명) | ✅ 11/19 (zip SHA-256 f2745df4…6dd1c2d0). 공개 링크에서 받은 manifest 서명이 앱 공개키로 검증됨(1.3.0 대비 버전 상향 통과), zip 오프셋으로 꺼낸 229개 파일 해시 일치, zip 안 version_info 1.4.0·build 7, manifest notes(ko 905자·en 1335자) 포함 확인. releases/latest = v1.4.0. 새 버전 내려받기→재시작 설치 실측은 다음 릴리즈 때 |
+
+## 큰 파일 업로드 끊김 (2026-12-03~) `docs/SPEC_UPLOAD_2026-12-03.md`
+| 단계 | 상태 |
+|---|---|
+| 원인 실측 | ✅ 12/03 Claude: ① 업로드 데이터 뒤 pong 지연 → WS 1011 ping timeout ② OpenSSH 9.9 `ieof packet referred to nonexistent channel` → SSH 전체 끊김(paramiko shutdown EOF 송신 경쟁, 안 쓰는 exec stdin GC) ③ 터미널 종료가 전송 중 SSH를 닫음 |
+| 구현(worktree fix/upload-flow) | ✅ 12/03 Codex 3회(1차 + 리뷰 반영 + ieof 원인 수정) |
+| 리뷰(Codex 작성 → agy) | ✅ 12/03 agy 2회·Claude: 비파이프라인 쓰기 속도·루프 막는 SSH 닫기·종료 원인 경쟁 수정, 나머지 낮음 기록 |
+| 검증 | ✅ 12/03 가짜 sshd: 셸 exit 중 업로드·1.5GB·취소 시 반쪽 삭제·t_dlout·t_dlclose·t_smoke 통과. 실서버(OpenSSH 9.9p1) 1.2GB 431초 성공(rekey 2회). t_sftp_failure는 수정 전부터 실패(기존) |
+| 기록만(낮음) | ⏳ SCP 쓰기 즉시 실패 시 EOF 경쟁 잔존, exec_no_stdin stderr 2MB 초과 시 막힘(기존과 같음), T() shield 취소 지연, fsadapt·ftpconn 세션 지연 닫기 없음, t_sftp_failure 기존 실패 |
+| 커밋·릴리즈 v1.4.1 | ⏳ |

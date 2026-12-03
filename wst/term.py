@@ -121,11 +121,15 @@ def _parse_mon(out, prev):
 
 async def _files_only(ws, client, jump, sid, send_json):
     """셸 없는 SFTP 세션: 브라우저 탭이 닫히거나 SSH가 끊길 때까지 연결만 유지."""
+    sess = common.SESSIONS[sid]
+    reason = "브라우저 WS 끊김"
     async def watch():
+        nonlocal reason
         while True:
             await asyncio.sleep(3)
             t = client.get_transport()
             if not (t and t.is_active()):
+                reason = "SSH 연결 끊김"
                 try:
                     await send_json(type="closed", exit=None)          # 끊김 → 자동 재접속 대상
                     await ws.close()
@@ -141,9 +145,13 @@ async def _files_only(ws, client, jump, sid, send_json):
     finally:
         w.cancel()
         common.SESSIONS.pop(sid, None)
-        client.close()
-        if jump:
-            jump.close()
+        common.log_ws_close(ws, "터미널")
+        print(f"[-] 터미널 종료: {reason}")
+        from wst.sftp import close_dl
+        try:
+            await asyncio.to_thread(common.close_session, sess)
+        finally:
+            await asyncio.to_thread(close_dl, sess)
 
 
 # ── 터미널 폴더 추적 ──────────────────────────────────────────
@@ -238,7 +246,8 @@ async def terminal_handler(ws):
         scrub(p)
 
     sid = secrets.token_urlsafe(18)
-    sess = common.SESSIONS[sid] = {"client": client, "enc": enc, "shellpid": None}
+    sess = common.SESSIONS[sid] = {"client": client, "jump": jump, "enc": enc, "shellpid": None,
+                                   "transfer_lock": threading.Lock()}
     log = None
     if (p.get("log") or {}).get("on"):
         try:
@@ -256,12 +265,16 @@ async def terminal_handler(ws):
         await _files_only(ws, client, jump, sid, send_json)
         return
 
+    end_reason = {"text": "브라우저 WS 끊김"}
+
     def pump_output():
         dec = codecs.getincrementaldecoder(enc)("replace")
+        shell_ended = False
         try:
             while True:
                 data = chan.recv(65536)
                 if not data:
+                    shell_ended = True
                     break
                 text = dec.decode(data)
                 if log:
@@ -273,6 +286,11 @@ async def terminal_handler(ws):
         code = chan.recv_exit_status() if chan.exit_status_ready() else None
         if code == -1:          # paramiko: 종료 코드 없이 끊김(네트워크 단절 등) → 자동 재접속 대상
             code = None
+        t = client.get_transport()
+        if not (t and t.is_active()):
+            end_reason["text"] = "SSH 연결 끊김"
+        elif shell_ended:
+            end_reason["text"] = f"셸 종료({code})"
 
         async def _end():
             try:
@@ -327,13 +345,15 @@ async def terminal_handler(ws):
     finally:
         set_monitor(False)
         from wst.sftp import close_dl
-        sess = common.SESSIONS.pop(sid, None)
+        common.SESSIONS.pop(sid, None)
+        reason = end_reason["text"]
         chan.close()
-        client.close()
-        if jump:
-            jump.close()
+        common.log_ws_close(ws, "터미널")
+        print(f"[-] 터미널 종료: {reason}")
+        try:
+            await asyncio.to_thread(common.close_session, sess)
+        finally:
+            await asyncio.to_thread(close_dl, sess)
         if log:
             log.close()
         print(f"[-] {peer[0]} → {target}")
-        if sess is not None:
-            await asyncio.to_thread(close_dl, sess)

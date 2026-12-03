@@ -13,6 +13,7 @@ import errno
 import json
 import secrets
 import shlex
+import socket
 import stat
 import threading
 import time
@@ -21,6 +22,8 @@ import paramiko
 from websockets.exceptions import ConnectionClosed
 
 from wst.term import term_cwd
+from wst import common
+from wst.sshconn import exec_no_stdin
 
 CHUNK = 256 * 1024
 EDIT_LIMIT = 10 * 1024 * 1024
@@ -42,14 +45,20 @@ class OpError(Exception):
         self.code = code
 
 
-def _err(e):
+def _err(e, client=None):
     if isinstance(e, OpError):
         return str(e)
+    if isinstance(e, EOFError):
+        return "SSH 연결이 끊겨 전송이 중단되었습니다"
     code = getattr(e, "errno", None)
     msg = {errno.ENOENT: "파일/폴더가 없습니다", errno.EACCES: "권한이 없습니다",
            errno.EEXIST: "이미 존재합니다"}.get(code)
     if msg:
         return msg
+    if hasattr(client, "get_transport") and isinstance(e, (paramiko.SSHException, socket.error)):
+        t = client.get_transport()
+        if not (t and t.is_active()):
+            return "SSH 연결이 끊겨 전송이 중단되었습니다"
     s = str(e)
     if "Failure" in s:
         return "실패 (폴더가 비어 있지 않거나 권한 문제일 수 있음)"
@@ -122,7 +131,17 @@ def read_ticket(tok):
 
 
 async def sftp_handler(ws, sess):
-    T = asyncio.to_thread
+    async def T(fn, *args):
+        # 취소돼도 Paramiko 작업은 스레드에서 계속된다. 정리 전에 끝까지 기다린다.
+        task = asyncio.create_task(asyncio.to_thread(fn, *args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            try:
+                await task
+            except Exception:
+                pass
+            raise
     enc = sess["enc"]
     client = sess["client"]
 
@@ -146,8 +165,9 @@ async def sftp_handler(ws, sess):
     try:
         sftp = await T(client.open_sftp)
     except Exception as e:
+        print(f"[!] SFTP open 실패: {type(e).__name__}: {common.diagnostic_text(e)}")
         if not isinstance(client, paramiko.SSHClient):
-            await reply(id=0, error=f"SFTP를 열 수 없습니다: {_err(e)}")
+            await reply(id=0, error=f"SFTP를 열 수 없습니다: {_err(e, client)}")
             return
         from wst import fsadapt                      # SFTP 서브시스템이 꺼진 서버 → 셸 명령(ls·cat…)으로 대신 (SCP 모드)
         fallback_error = str(e) or type(e).__name__
@@ -222,12 +242,21 @@ async def sftp_handler(ws, sess):
                 break
         return {"results": res, "truncated": len(res) >= limit or bool(stack)}
 
-    def do_xcopy(src_sid, items, dst_dir):
-        """다른 탭(세션)의 파일·폴더를 이 세션의 dst_dir로 복사 (두 칸 탐색기 / 서버 ↔ 서버). 서버 안에서 바로 흘려보냄."""
-        from wst import common
-        src_sess = common.SESSIONS.get(src_sid)
+    def copy_from(m):
+        src_sess = common.SESSIONS.get(m["srcSid"])
         if not src_sess:
             raise OpError("원본 탭의 연결이 끊어졌습니다")
+        with common.transfer(src_sess):
+            try:
+                return do_xcopy(src_sess, m["items"], m["dst"])
+            except (paramiko.SSHException, OSError) as e:
+                message = _err(e, src_sess["client"])
+                if message == "SSH 연결이 끊겨 전송이 중단되었습니다":
+                    raise EOFError(str(e)) from e
+                raise
+
+    def do_xcopy(src_sess, items, dst_dir):
+        """다른 탭(세션)의 파일·폴더를 이 세션의 dst_dir로 복사 (두 칸 탐색기 / 서버 ↔ 서버). 서버 안에서 바로 흘려보냄."""
         senc = src_sess["enc"]
         try:
             src = src_sess["client"].open_sftp()
@@ -346,9 +375,9 @@ async def sftp_handler(ws, sess):
             raise OpError("소유자/그룹 이름이 올바르지 않습니다")
         cmd = b"chown " + (b"-R " if recursive else b"") + b"-- " + \
             shlex.quote(spec).encode(enc) + b" " + shlex.quote(path).encode(enc, "replace")
-        stdin, stdout, stderr = client.exec_command(cmd, timeout=30)
-        err = stderr.read().decode(enc, "replace").strip()
-        if stdout.channel.recv_exit_status() != 0:
+        _, err, code = exec_no_stdin(client, cmd, timeout=30)
+        err = err.decode(enc, "replace").strip()
+        if code != 0:
             raise OpError(err or "chown 실패 (root 권한이 필요할 수 있음)")
 
     def do_read(path):
@@ -392,8 +421,12 @@ async def sftp_handler(ws, sess):
         return sftp.stat(p).st_mtime
 
     async def do_get(rid, path):
-        f = await T(sftp.open, to_srv(path), "rb")
+        f = None
+        def open_get():
+            nonlocal f
+            f = sftp.open(to_srv(path), "rb")
         try:
+            await T(open_get)
             size = (await T(f.stat)).st_size
             f.prefetch(size)
             await reply(id=rid, ok=True, size=size)
@@ -401,33 +434,54 @@ async def sftp_handler(ws, sess):
                 await ws.send(chunk)
             await reply(id=rid, done=True)
         finally:
-            await T(f.close)
+            if f is not None:
+                await T(f.close)
 
     async def do_put(rid, path):
         sp = to_srv(path)
-        f = await T(sftp.open, sp, "wb")
-        f.set_pipelined(True)
+        f = None
         finished = False
+        received = written = ack = 0
+        cause = "완료 전 WS 끊김"
         try:
+            def open_put():
+                nonlocal f
+                f = sftp.open(sp, "wb")
+                # ack는 write 반환 뒤 보내며, SSH 채널 창이 역압을 준다.
+                # 파이프라인 쓰기 오류는 put_end의 close에서 확인한다.
+                f.set_pipelined(True)
+            await T(open_put)
             await reply(id=rid, ok=True)
             async for m in ws:
                 if isinstance(m, bytes):
+                    received += len(m)
                     await T(f.write, m)
+                    written += len(m)
+                    if written - ack >= 1024 * 1024:
+                        ack = written
+                        await reply(id=rid, ack=ack)
                 elif json.loads(m).get("op") == "put_end":
                     await T(f.close)
                     finished = True
                     await reply(id=rid, done=True)
                     return
+        except BaseException as e:
+            cause = type(e).__name__
+            raise
         finally:
-            if not finished:          # 중단된 업로드 → 반쪽 파일 삭제
+            if not finished:
+                print(f"[!] 업로드 중단: {common.diagnostic_text(path)} ({received}B, {cause})")
                 try:
-                    await T(f.close)
+                    if f is not None:
+                        await T(f.close)
                 except Exception:
                     pass
                 try:
-                    await T(sftp.remove, sp)
-                except Exception:
-                    pass
+                    if f is not None:
+                        await T(sftp.remove, sp)
+                except Exception as e:
+                    print(f"[!] 반쪽 파일 삭제 실패: {common.diagnostic_text(path)} "
+                          f"({type(e).__name__}: {common.diagnostic_text(e)})")
 
     try:
         async for msg in ws:
@@ -436,6 +490,15 @@ async def sftp_handler(ws, sess):
             m = json.loads(msg)
             rid, op = m.get("id"), m.get("op")
             try:
+                if op in ("put", "get", "xcopy"):
+                    with common.transfer(sess):
+                        if op == "put":
+                            await do_put(rid, m["path"])
+                        elif op == "get":
+                            await do_get(rid, m["path"])
+                        else:
+                            await reply(id=rid, ok=True, **await T(copy_from, m))
+                    continue
                 if op == "list":
                     path, entries = await T(do_list, m.get("path"))
                     listed = True
@@ -470,29 +533,29 @@ async def sftp_handler(ws, sess):
                 elif op == "write":
                     mt = await T(do_write, m["path"], m["text"], m.get("enc"), m.get("mtime"), m.get("force"))
                     await reply(id=rid, ok=True, mtime=mt)
-                elif op == "xcopy":
-                    await reply(id=rid, ok=True, **await T(do_xcopy, m["srcSid"], m["items"], m["dst"]))
                 elif op == "find":
                     await reply(id=rid, ok=True, **await T(do_find, m["path"], m["pattern"]))
                 elif op == "dlticket":
                     await reply(id=rid, ok=True, token=make_ticket(sess, to_srv(m["path"]), m["path"].rsplit("/", 1)[-1]))
                 elif op == "termcwd":
                     await reply(id=rid, ok=True, path=await T(term_cwd, sess))
-                elif op == "get":
-                    await do_get(rid, m["path"])
-                elif op == "put":
-                    await do_put(rid, m["path"])
                 else:
                     await reply(id=rid, error=f"unknown op {op}")
             except ConnectionClosed:
+                print(f"[!] SFTP {common.diagnostic_text(op)} 실패: ConnectionClosed: WS 끊김")
+                raise
+            except asyncio.CancelledError:
+                print(f"[!] SFTP {common.diagnostic_text(op)} 실패: CancelledError: 취소됨")
                 raise
             except Exception as e:
+                print(f"[!] SFTP {common.diagnostic_text(op)} 실패: {type(e).__name__}: {common.diagnostic_text(e)}")
                 info = {}
                 if op == "list" and fallback_error is not None and not listed:
                     info = {"reason": "shell_fallback_failed",
                             "detail": f"SFTP: {fallback_error}\nShell: {str(e) or type(e).__name__}"}
-                await reply(id=rid, error=_err(e), code=getattr(e, "code", None), **info)
+                await reply(id=rid, error=_err(e, client), code=getattr(e, "code", None), **info)
     except ConnectionClosed:
         pass
     finally:
+        common.log_ws_close(ws, "SFTP")
         await T(sftp.close)

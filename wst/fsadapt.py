@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from wst.ftpconn import Attr
+from wst.sshconn import exec_no_stdin
 
 
 def _s(path):
@@ -22,8 +23,19 @@ class _ExecFile:
     def __init__(self, client, path, mode, attr):
         self.attr, self.mode = attr, mode
         q = shlex.quote(_s(path))
-        self.stdin, self.stdout, self.stderr = client.exec_command(("cat -- " if "r" in mode else "cat > ") + q)
-        self.chan = self.stdout.channel
+        if "r" in mode:
+            self.chan = client.get_transport().open_session(timeout=None)
+            try:
+                self.chan.settimeout(None)
+                self.chan.exec_command("cat -- " + q)
+                self.stdout = self.chan.makefile("rb")
+                self.stderr = self.chan.makefile_stderr("rb")
+            except Exception:
+                self.chan.close()
+                raise
+        else:
+            self.stdin, self.stdout, self.stderr = client.exec_command("cat > " + q)
+            self.chan = self.stdout.channel
 
     def prefetch(self, *a):
         pass
@@ -66,9 +78,7 @@ class ShellSftp:
         self.c = client
 
     def _run(self, cmd):
-        _, o, e = self.c.exec_command("sh -c " + shlex.quote(cmd), timeout=20)   # 로그인 셸이 csh/fish여도
-        out, err = o.read(), e.read()
-        code = o.channel.recv_exit_status()
+        out, err, code = exec_no_stdin(self.c, "sh -c " + shlex.quote(cmd), timeout=20)   # 로그인 셸이 csh/fish여도
         if code:
             msg = err.decode("utf-8", "replace").strip()
             if "No such file" in msg:

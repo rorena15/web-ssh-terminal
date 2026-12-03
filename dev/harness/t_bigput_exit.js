@@ -1,0 +1,16 @@
+// 업로드 중 터미널 셸 종료(TMOUT 자동 로그아웃 흉내). lib.js 앞에 붙임. const MB=…;
+const s = await openFake();
+setSide('sftp'); await until(() => s.sftp && s.sftp.cwd, 5000, 'sftp');
+const sp = s.sftp;
+await sp.list('/home/test', true);
+const part = new Uint8Array(1 << 20);
+const file = new File(Array(MB).fill(part), 'big.bin');
+const t0 = performance.now();
+let res = null;
+const x = sp.addXfer('⬆', 'big.bin');
+const ok0 = x.ok.bind(x), fail0 = x.fail.bind(x);
+x.ok = (m) => { res = { ok: m }; return ok0(m); };
+x.fail = (m) => { res = { fail: m }; return fail0(m); };
+setTimeout(() => sendInput(s, new TextEncoder().encode('exit\r')), 3000);
+await sp.uploadJob([{ file, rel: 'big.bin' }], '/home/test', x);
+return { res, sec: Math.round((performance.now() - t0) / 1000), state: s.state };

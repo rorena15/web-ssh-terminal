@@ -742,7 +742,7 @@ class SftpPanel {
 
   async uploadJob(items, dir, x) {
     if (x.finished) return;
-    const CHUNK = 256 * 1024, HIGH = 4 * 1024 * 1024;
+    const CHUNK = 256 * 1024, HIGH = 4 * 1024 * 1024, WINDOW = 2 * 1024 * 1024;
     let c;
     try {
       c = await openChan(this.s.sid);
@@ -759,19 +759,29 @@ class SftpPanel {
       let done = 0;
       for (const { file, rel } of files) {
         await c.req({ op: 'put', path: joinPath(dir, rel) });
+        let ack = 0;
+        const receive = async () => {
+          const m = await c.recv();
+          if (m.error) throw new Error(`${rel}: ${m.error}`);
+          if (typeof m.ack === 'number') {
+            ack = m.ack;
+            x.progress(done + ack, total);
+          }
+          return m;
+        };
         for (let off = 0; off < file.size; off += CHUNK) {
+          while (off + Math.min(CHUNK, file.size - off) - ack > WINDOW) await receive();
           while (c.buffered > HIGH) {
             if (c.closed) throw new Error('연결 끊김');
             await sleep(15);
           }
           if (c.closed) throw new Error(x.finished ? '취소됨' : '연결 끊김');
           c.send(await file.slice(off, off + CHUNK).arrayBuffer());
-          x.progress(Math.max(0, done + off + CHUNK - c.buffered), total);
         }
         c.send({ op: 'put_end' });
-        const d = await c.recv();
-        if (d.error) throw new Error(`${rel}: ${d.error}`);
+        while (!(await receive()).done) { /* 마지막 ack 뒤 완료 응답 대기 */ }
         done += file.size;
+        x.progress(done, total);
       }
       x.ok(files.length > 1 ? `${files.length}개 파일` : '완료');
     } catch (err) { x.fail(err.message); } finally { c?.close(); }
