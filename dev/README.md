@@ -34,6 +34,7 @@
 | `harness/t_menu.js` | 11/17 메뉴 개편 명세 시험 — agy가 `docs/SPEC_MENU_2026-11-17.md`만 보고 작성(라벨 "네트워킹"은 Codex 갱신). 메뉴바 순서·하위 메뉴(마우스·키보드)·오른쪽 끝 위치·사용법 창·버전 정보·툴바 도구. lib.js 앞에 붙임 |
 | `harness/t_bigput.js`, `t_bigput_exit.js`, `t_bigput_abort.js` | 12/03 큰 파일 업로드(`docs/SPEC_UPLOAD_2026-12-03.md`, Claude 검증): 화면 uploadJob 경로로 대용량 업로드 / 업로드 중 셸 `exit`해도 완료 / 업로드 중 취소 시 반쪽 파일 삭제. lib.js 앞에 붙이고 그 앞에 `const MB=…;`, 가짜 sshd 2222 필요 |
 | `harness/t_menu_feat.js` | 11/17 메뉴 개편(Claude 검증): 기능 끔 시 항목·부모 숨김, 메뉴가 열린 동안 키가 터미널로 안 감(대조군 포함), 닫으면 포커스 복귀. lib.js 앞에 붙임, 가짜 sshd 2222 필요 |
+| `harness/t_serial.py <COM> [속도]` | 12/30 시리얼 시험(Claude): 실제 Cisco 콘솔 필요(프롬프트 상태, 주석 줄 `!`만 보냄, Break 안 보냄). 에코 지연·긴 붙여넣기 누락·붙여넣기 중 닫고 다시 열기·사용 중 안내·닫은 뒤 거절. venv 파이썬으로 실행 |
 | `harness/shot.py` | 1400×900 화면 캡처 |
 | `harness/readme_seed.py <데이터 폴더>` | README용 더미 세션·설정·SFTP 파일 생성. 실제 `data/`와 기존 JSON 덮어쓰기 거부 |
 | `harness/readme_shots.js` | README 5장 촬영: main(좌우 분할)·sftp·tunnels·palette·settings. lib.js 자동 포함 |

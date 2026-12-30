@@ -507,6 +507,7 @@ function tabMenu(s, x, y) {
     { label: '새 창으로 분리', hint: 'Ctrl+Shift+D', action: () => detachTab(s) },
     s.rfb ? { label: 'Ctrl+Alt+Del 보내기', action: () => vncSendCad(s) } : null,
     s.rfb ? { label: '내 클립보드를 원격으로', action: () => vncPaste(s) } : null,
+    s.spec.type === 'serial' && s.state === 'on' ? { label: 'Break 보내기', action: () => { sendCtl(s, { type: 'break' }); toast('Break 신호를 보냈습니다'); } } : null,
     { label: '터미널에서 찾기', hint: 'Ctrl+Shift+F', action: () => openFind(s) },
     { label: '출력 저장…', hint: 'Ctrl+Shift+S', action: () => saveOutput(s) },
     { label: '출력 인쇄…', action: () => printOutput(s) },

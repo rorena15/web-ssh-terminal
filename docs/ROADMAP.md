@@ -107,3 +107,14 @@
 | 검증 | ✅ 12/03 가짜 sshd: 셸 exit 중 업로드·1.5GB·취소 시 반쪽 삭제·t_dlout·t_dlclose·t_smoke 통과. 실서버(OpenSSH 9.9p1) 1.2GB 431초 성공(rekey 2회). t_sftp_failure는 수정 전부터 실패(기존) |
 | 기록만(낮음) | ⏳ SCP 쓰기 즉시 실패 시 EOF 경쟁 잔존, exec_no_stdin stderr 2MB 초과 시 막힘(기존과 같음), T() shield 취소 지연, fsadapt·ftpconn 세션 지연 닫기 없음, t_sftp_failure 기존 실패 |
 | 커밋·릴리즈 v1.4.1 | ✅ 12/03 main 38f686d, 태그 v1.4.1 → CI build 성공·release 승인 후 서명. 공개 링크에서 받은 manifest 서명 앱 공개키로 검증(1.4.0 대비 상향), zip 안 229개 파일 해시 일치, exe FileVersion 1.4.1, notes ko 754자·en 1217자. zip SHA-256 0ca365ed… |
+
+## 시리얼 입력 지연 수정 (2026-12-30)
+
+| 항목 | 상태 |
+|---|---|
+| 원인 | 동기 핸들이라 읽기 대기(200ms) 동안 쓰기가 막힘. 쓰기 결과를 확인하지 않아 전송 실패를 알 수 없음 |
+| 구현(Claude) | ✅ overlapped I/O, 끝까지 보내기·실패 알림, 쓰기 분리(탭 닫기 바로 반영), 붙여넣기에도 CR+LF, 탭 메뉴 'Break 보내기' |
+| 검증 | ✅ 실제 스위치 콘솔(FTDI, 9600): 에코 중앙 95ms(최대 686) → 23ms(최대 24), 3300바이트 붙여넣기 누락 없음, 붙여넣기 중 닫고 다시 열기 0.21초(`dev/harness/t_serial.py`) |
+| 알게 된 것 | 진행 중인 쓰기를 CancelIoEx로 끊으면 FTDI 드라이버가 다음에 연 포트까지 응답하지 않음 → 제한 시간까지 기다렸다 닫음 |
+| 미확인 | 실제 장비로 Break, 흐름 제어로 멈춘 상태, 사용 중 케이블 뽑기, FTDI 외 칩 |
+| 커밋·릴리즈 | ⏳ |

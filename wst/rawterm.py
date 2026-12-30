@@ -7,9 +7,11 @@ Serial은 이 PC의 COM 포트를 여는 기능이라 LOCAL_MODE(127.0.0.1 바�
 import asyncio
 import codecs
 import json
+import re
 import socket
 import struct
 import threading
+import time
 
 from websockets.exceptions import ConnectionClosed
 
@@ -114,17 +116,53 @@ def list_com_ports():
 
 
 class Serial:
+    """COM 포트 하나. overlapped 핸들이라 읽는 중에도 쓰기가 기다리지 않는다.
+
+    (동기 핸들은 Windows가 같은 핸들의 I/O를 한 줄로 세워, 읽기 대기 200ms마다 키 입력이 막혔음)
+    """
+    STALL = 10                                              # 한 바이트도 못 보내면 포기하는 시간(초)
+
     def __init__(self, port, baud=9600, bits=8, parity="N", stop=1, flow="none"):
         import ctypes
         import ctypes.wintypes as wt
-        self.k = k = ctypes.windll.kernel32
         self.ct, self.wt = ctypes, wt
-        k.CreateFileW.restype = wt.HANDLE
-        h = k.CreateFileW(f"\\\\.\\{port}", 0xC0000000, 0, None, 3, 0, None)   # GENERIC_READ|WRITE, OPEN_EXISTING
-        if h in (None, wt.HANDLE(-1).value):
-            err = ctypes.GetLastError()
+        P, H, D, B = ctypes.c_void_p, wt.HANDLE, wt.DWORD, wt.BOOL
+        self.k = k = ctypes.WinDLL("kernel32", use_last_error=True)   # 전용 인스턴스: 다른 코드의 argtypes와 섞이지 않음
+        for name, res, args in (
+                ("CreateFileW", H, [wt.LPCWSTR, D, D, P, D, D, H]), ("CreateEventW", H, [P, B, B, wt.LPCWSTR]),
+                ("CloseHandle", B, [H]), ("CancelIoEx", B, [H, P]), ("SetupComm", B, [H, D, D]),
+                ("GetCommState", B, [H, P]), ("SetCommState", B, [H, P]), ("SetCommTimeouts", B, [H, P]),
+                ("ClearCommError", B, [H, P, P]), ("SetCommBreak", B, [H]), ("ClearCommBreak", B, [H]),
+                ("ReadFile", B, [H, P, D, P, P]), ("WriteFile", B, [H, P, D, P, P]), ("GetOverlappedResult", B, [H, P, P, B])):
+            f = getattr(k, name)
+            f.restype, f.argtypes = res, args
+
+        class OVERLAPPED(ctypes.Structure):
+            _fields_ = [("Internal", P), ("InternalHigh", P), ("Offset", D), ("OffsetHigh", D), ("hEvent", H)]
+        self.OVERLAPPED = OVERLAPPED
+        self.closed = threading.Event()
+        self.rlock, self.wlock, self.block = threading.Lock(), threading.Lock(), threading.Lock()   # 읽기·쓰기·Break
+        self.h = self.rev = self.wev = None
+        self.got = False
+        self.chunk = max(1, min(256, int(baud) // 100))     # 한 번에 약 0.1초 분량: 정상일 땐 쓰기 제한에 걸리지 않음
+
+        h = k.CreateFileW(f"\\\\.\\{port}", 0xC0000000, 0, None, 3, 0x40000000, None)   # READ|WRITE, OPEN_EXISTING, OVERLAPPED
+        if h in (None, H(-1).value):
+            err = ctypes.get_last_error()
             raise OSError({2: f"{port}이(가) 없습니다", 5: f"{port}을(를) 다른 프로그램이 쓰고 있습니다"}.get(err, f"{port} 열기 실패 ({err})"))
         self.h = h
+        try:
+            self._setup(baud, bits, parity, stop, flow)
+        except BaseException:
+            self.close()
+            raise
+
+    def _setup(self, baud, bits, parity, stop, flow):
+        ctypes, wt, k, h = self.ct, self.wt, self.k, self.h
+        self.rev, self.wev = k.CreateEventW(None, True, False, None), k.CreateEventW(None, True, False, None)
+        if not self.rev or not self.wev:
+            raise OSError(f"포트 준비 실패 ({ctypes.get_last_error()})")
+        k.SetupComm(h, 65536, 4096)                         # 권장값일 뿐이라 실패해도 계속
 
         class DCB(ctypes.Structure):
             _fields_ = [("DCBlength", wt.DWORD), ("BaudRate", wt.DWORD), ("flags", wt.DWORD), ("wReserved", wt.WORD),
@@ -150,32 +188,71 @@ class Serial:
             d.XonChar, d.XoffChar, d.XonLim, d.XoffLim = b"\x11", b"\x13", 2048, 512
         d.flags = flags
         if not k.SetCommState(h, ctypes.byref(d)):
-            self.close()
             raise OSError(f"통신 설정을 적용할 수 없습니다 ({baud} {bits}{parity}{stop})")
+        # 읽기: 받은 게 있으면 바로, 없으면 첫 바이트를 최대 200ms 기다림 (MAXDWORD, MAXDWORD, n 조합) / 쓰기: 최대 500ms
+        if not k.SetCommTimeouts(h, ctypes.byref((wt.DWORD * 5)(0xFFFFFFFF, 0xFFFFFFFF, 200, 0, 500))):
+            raise OSError(f"포트 제한 시간 설정 실패 ({ctypes.get_last_error()})")
 
-        class TO(ctypes.Structure):
-            _fields_ = [(n, wt.DWORD) for n in ("RI", "RTM", "RTC", "WTM", "WTC")]
-        k.SetCommTimeouts(h, ctypes.byref(TO(50, 0, 200, 0, 2000)))   # 읽기: 최대 200ms 기다림
+    def _io(self, func, buf, size, event, what):
+        """I/O 한 번. 끝난 것을 확인한 뒤에만 돌아오므로 buf·OVERLAPPED가 먼저 사라지지 않음"""
+        if self.closed.is_set():
+            raise OSError("포트가 닫혔습니다")
+        ov, n = self.OVERLAPPED(), self.wt.DWORD()
+        ov.hEvent = event
+        ref = self.ct.byref(ov)
+        ok = func(self.h, buf, size, None, ref)
+        if ok or self.ct.get_last_error() == 997:           # ERROR_IO_PENDING
+            ok = self.k.GetOverlappedResult(self.h, ref, self.ct.byref(n), True)
+        if not ok:
+            raise OSError(f"{what} 실패 ({self.ct.get_last_error()}, 케이블이 빠졌을 수 있음)")
+        return n.value
 
     def read(self):
-        buf = self.ct.create_string_buffer(4096)
-        n = self.wt.DWORD()
-        if not self.k.ReadFile(self.h, buf, 4096, self.ct.byref(n), None):
-            raise OSError("포트 읽기 실패 (케이블이 빠졌을 수 있음)")
-        return buf.raw[:n.value]
+        with self.rlock:
+            if self.got:
+                self.closed.wait(0.008)                     # 연속 출력은 조금 모아서 읽음 (첫 바이트는 늦추지 않음)
+            buf = self.ct.create_string_buffer(4096)
+            n = self._io(self.k.ReadFile, buf, 4096, self.rev, "포트 읽기")
+            self.got = n > 0
+            if not n and not self.k.ClearCommError(self.h, None, None):   # 빠진 장치가 빈 값만 돌려주는 드라이버 대비
+                raise OSError("포트 읽기 실패 (케이블이 빠졌을 수 있음)")
+            return buf.raw[:n]
 
     def write(self, data):
-        n = self.wt.DWORD()
-        self.k.WriteFile(self.h, data, len(data), self.ct.byref(n), None)
+        with self.wlock:
+            pos, last = 0, time.monotonic()
+            while pos < len(data):
+                part = data[pos:pos + self.chunk]
+                n = self._io(self.k.WriteFile, part, len(part), self.wev, "포트 쓰기")
+                if n:
+                    pos, last = pos + n, time.monotonic()
+                elif time.monotonic() - last > self.STALL:
+                    raise OSError(f"{len(data) - pos}바이트를 보내지 못함 (장비가 받지 않음, 흐름 제어 설정 확인)")
+                else:
+                    self.closed.wait(0.05)
 
     def send_break(self):
-        self.k.SetCommBreak(self.h)
-        threading.Timer(0.3, lambda: self.k.ClearCommBreak(self.h)).start()
+        with self.block:
+            if self.closed.is_set() or not self.k.SetCommBreak(self.h):
+                raise OSError("Break를 보내지 못함")
+            self.closed.wait(0.3)
+            self.k.ClearCommBreak(self.h)
 
     def close(self):
-        if getattr(self, "h", None):
-            self.k.CloseHandle(self.h)
-            self.h = None
+        self.closed.set()                                   # 이후의 새 I/O는 _io에서 거절
+        # 진행 중인 I/O는 제한 시간(읽기 0.2초·쓰기 0.5초)에 스스로 끝나므로 기다렸다 닫는다.
+        # 쓰기를 바로 취소하면 FTDI 드라이버가 다음에 연 포트까지 응답하지 않음(2026-12-30 실측) → 안 끝날 때만 취소
+        end = time.monotonic() + 2
+        for lock in (self.wlock, self.rlock, self.block):
+            if lock.acquire(timeout=max(0, end - time.monotonic())):
+                lock.release()
+            elif self.h:
+                self.k.CancelIoEx(self.h, None)
+        with self.wlock, self.rlock, self.block:
+            for name in ("h", "rev", "wev"):
+                if getattr(self, name):
+                    self.k.CloseHandle(getattr(self, name))
+                    setattr(self, name, None)
 
 
 # ── WebSocket 처리 ──────────────────────────────────────────
@@ -310,26 +387,51 @@ async def raw_handler(ws):
 
     threading.Thread(target=pump, daemon=True).start()
     in_dec = codecs.getincrementaldecoder("utf-8")("replace")
+
+    # 시리얼은 느려서 긴 붙여넣기가 몇 분 걸릴 수 있음 → 쓰기를 따로 돌려, 그동안에도 탭 닫기를 바로 알아챔
+    outq = asyncio.Queue()
+
+    async def serial_writer():
+        while True:
+            func, *args = await outq.get()
+            try:
+                await asyncio.to_thread(func, *args)
+            except OSError as e:
+                while not outq.empty():                     # 밀린 입력이 나중에 엉뚱한 때 들어가지 않게 버림
+                    outq.get_nowait()
+                try:
+                    await send_json(type="notice", message=f"보내지 못한 데이터가 있습니다: {e}")
+                except ConnectionClosed:
+                    return
+    writer = asyncio.create_task(serial_writer()) if proto == "serial" else None
     try:
         async for msg in ws:
             if isinstance(msg, bytes):
                 if enc != "utf-8":
                     msg = in_dec.decode(msg).encode(enc, "replace")
-                if proto == "serial" and p.get("crlf") and msg == b"\r":
-                    msg = b"\r\n"
-                await asyncio.to_thread(wr, msg)
+                if writer:
+                    if p.get("crlf"):
+                        msg = re.sub(rb"\r(?!\n)", b"\r\n", msg)
+                    outq.put_nowait((wr, msg))
+                else:
+                    await asyncio.to_thread(wr, msg)
             else:
                 m = json.loads(msg)
                 if m.get("type") == "resize" and proto == "telnet":
                     await asyncio.to_thread(dev.resize, int(m["cols"]), int(m["rows"]))
                 elif m.get("type") == "break" and proto == "serial":
-                    dev.send_break()
+                    outq.put_nowait((dev.send_break,))
     except ConnectionClosed:
         pass
     finally:
         stop.set()
+        if writer:
+            writer.cancel()
         try:
-            (dev.sock if proto == "telnet" else dev).close()
+            if proto == "serial":
+                await asyncio.to_thread(dev.close)          # 진행 중인 I/O가 끝나길 기다리므로 스레드에서
+            else:
+                (dev.sock if proto == "telnet" else dev).close()
         except Exception:
             pass
         for c in gws:
